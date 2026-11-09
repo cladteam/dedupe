@@ -29,8 +29,18 @@ def deduplication_of_visit_occurrence_table(filtered_visit_occurrence_table, vis
             .otherwise(lit(6))
             )
 
+    ## Here we are trying to prevent edge cases where two visits' end or start timestamps are just couple seconds apart. 
+    ## solution for here is to round the seconds into the closest minute; make two columns - one is "visit_start_datetime_round_to_min" and "visit_end_datetime_round_to_min"
+    df_join = df_join.withColumn(
+        "visit_start_datetime_round_to_min", 
+        (F.round(F.unix_timestamp("visit_start_datetime") / 60) * 60).cast("timestamp")
+        ).withColumn(
+        "visit_end_datetime_round_to_min", 
+        (F.round(F.unix_timestamp("visit_end_datetime") / 60) * 60).cast("timestamp")
+        )
+
     ## Mundane merge with "person_id", "visit_start_datetime", and "visit_end_datetime"
-    df_merged = df_join.groupBy("person_id", "visit_start_datetime", "visit_end_datetime").agg(
+    df_merged = df_join.groupBy("person_id", "visit_start_datetime_round_to_min", "visit_end_datetime_round_to_min").agg(
         ## decide which visit_occurrence_id to be the anchor for the mundane merge.        
         F.min(
             F.struct(
