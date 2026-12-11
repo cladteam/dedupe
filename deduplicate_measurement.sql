@@ -29,8 +29,8 @@
 --This may not be efficient to run as CTEs. If so, this can be broken up into multiple stages where each step
 --produces an intermediate table to feed into the next step.
 
---AI transparency statement: I used Claude to create this script based on the logic and structure of the condition_occurrence script. 
---I decided on the fields to match on.
+--AI Transparency Statement: These scripts were written with the assistance of Claude. Thorough, human-led unit tests
+--will be completed and documented before these scripts are used in a production capacity.
 
 --Find patients whose data is being sourced from multiple data partners
 with pts_in_multiple_sites as (

@@ -1,7 +1,7 @@
 -- ============================================================
 -- Author         : Emily Pfaff
 -- Date Created   : 9/21/26
--- Last Modified  : 10/29/26
+-- Last Modified  : 12/11/26
 -- OMOP Version   : 5.3.1
 -- OMOP Table     : condition_occurrence
 -- ============================================================
@@ -25,8 +25,8 @@
 --This may not be efficient to run as CTEs. If so, this can be broken up into multiple stages where each step
 --produces an intermediate table to feed into the next step.
 
---AI transparency statement: I used Claude to make some of my code more efficient, and used its suggestion for how to 
---implement the null handling procedure. I have tested the script to verify it behaves as expected.
+--AI Transparency Statement: These scripts were written with the assistance of Claude. Thorough, human-led unit tests
+--will be completed and documented before these scripts are used in a production capacity.
 
 --Find patients whose data is being sourced from multiple data partners
 with pts_in_multiple_sites as (
@@ -59,13 +59,16 @@ exact_groups as (
 --find groups that should be absorbed into another group (rule 2)
 --this is a self-join, but only within the same person + start date + condition concept,
 --so each block is tiny and this is nothing like a full cartesian product
+--both sides are pre-filtered: only a group with at least one unknown field can be absorbed, and only a group
+--with at least one known field can absorb. The absorbable side is usually a small fraction of the table,
+--so Spark may be able to broadcast it instead of shuffling both sides.
 absorptions as (
     SELECT
         d.group_id AS absorbed_group_id,
         w.group_id AS surviving_group_id,
         d.site_set AS absorbed_site_set
-    FROM exact_groups d
-    JOIN exact_groups w
+    FROM (SELECT * FROM exact_groups WHERE type_norm IS NULL OR status_norm IS NULL) d
+    JOIN (SELECT * FROM exact_groups WHERE type_norm IS NOT NULL OR status_norm IS NOT NULL) w
         ON  d.person_id = w.person_id
         AND d.condition_start_date = w.condition_start_date
         AND d.condition_concept_id = w.condition_concept_id
