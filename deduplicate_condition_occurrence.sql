@@ -11,16 +11,18 @@
 --   - condition_occurrence_id is unique across the whole table, not just within a site
 -- ============================================================
 -- Duplicate rules:
---   1. Rows are exact duplicates if they match on person_id, condition_start_date, condition_concept_id,
---      condition_type_concept_id, and condition_status_concept_id. For type and status, 0 and NULL
---      are treated as the same "unknown" value.
---   2. A row is also a duplicate (and is absorbed) if it differs from another row ONLY on type and/or status,
---      and every field where they differ is unknown (0/NULL) in this row and a real value in the other row.
---      The row with the real value(s) survives, and the absorbed row's sites are added to its contributing_sites.
---      If an absorbed row could match more than one surviving row (e.g. its type is unknown and two other rows
---      have different real types), its sites are credited to all of them.
---   3. Rows that each have a real value where the other is unknown (e.g. type=X/status=0 vs type=0/status=Y)
---      do not absorb each other and both survive.
+--   1. Rows are exact duplicates if they match on person_id, condition_concept_id, condition_start_date,
+--      condition_type_concept_id, and condition_status_concept_id. NULLs match NULLs on every field.
+--      condition_start_datetime is not matched: rows on the same condition_start_date match whatever their times.
+--      condition_concept_id must match exactly: rows at different levels of a concept hierarchy are never treated as
+--      duplicates.
+--      For condition_type_concept_id and condition_status_concept_id, 0 and NULL are treated as the same value.
+--   2. A row is also a duplicate (and is absorbed) if it matches another row on every field except
+--      condition_type_concept_id, and its condition_type_concept_id is unknown while the other row's is a real value.
+--      The row with the real value survives, and the absorbed row's sites are added to its contributing_sites. If
+--      there are several rows with different real values, the unknown row's sites are credited to all of them.
+--      condition_status_concept_id has no override: an unknown value does NOT merge with a real one; both rows
+--      survive.
 -- ============================================================
 --This may not be efficient to run as CTEs. If so, this can be broken up into multiple stages where each step
 --produces an intermediate table to feed into the next step.
@@ -36,76 +38,52 @@ with pts_in_multiple_sites as (
 	HAVING count(distinct data_partner_id) >= 2
 ),
 
---grab all condition rows for those patients only
---normalize type and status so that 0 and NULL are both NULL ("unknown")
-get_all_conds as (
-	SELECT m.*,
-		NULLIF(m.condition_type_concept_id, 0) AS type_norm,
-		NULLIF(m.condition_status_concept_id, 0) AS status_norm
-	FROM condition_occurrence m JOIN pts_in_multiple_sites p ON m.person_id = p.person_id
+--grab all condition_occurrence rows for those patients only
+--normalize type and status so that 0 and NULL are both NULL
+all_conds as (
+	SELECT c.*,
+		NULLIF(c.condition_type_concept_id, 0) AS type_norm,
+		NULLIF(c.condition_status_concept_id, 0) AS status_norm
+	FROM condition_occurrence c JOIN pts_in_multiple_sites pts ON c.person_id = pts.person_id
 ),
 
 --collapse exact duplicates (rule 1), keeping the set of contributing sites for each group
 --we arbitrarily select the min condition_occurrence_id to represent each group
 exact_groups as (
     SELECT
-        person_id, condition_start_date, condition_concept_id, type_norm, status_norm,
+        person_id, condition_concept_id, condition_start_date, type_norm, status_norm,
         collect_set(CAST(data_partner_id AS STRING)) AS site_set,
         MIN(condition_occurrence_id) AS group_id
-    FROM get_all_conds
-    GROUP BY person_id, condition_start_date, condition_concept_id, type_norm, status_norm
+    FROM all_conds
+    GROUP BY
+        person_id, condition_concept_id, condition_start_date, type_norm, status_norm
 ),
 
---find groups that should be absorbed into another group (rule 2)
---this is a self-join, but only within the same person + start date + condition concept,
---so each block is tiny and this is nothing like a full cartesian product
---both sides are pre-filtered: only a group with at least one unknown field can be absorbed, and only a group
---with at least one known field can absorb. The absorbable side is usually a small fraction of the table,
---so Spark may be able to broadcast it instead of shuffling both sides.
-absorptions as (
+--apply the condition_type_concept_id override (rule 2)
+--because condition_type_concept_id is the only field that can be overridden, a window over every other match field is enough;
+--windows treat NULL = NULL in the partition, so nullable match fields compare correctly
+override_resolution as (
     SELECT
-        d.group_id AS absorbed_group_id,
-        w.group_id AS surviving_group_id,
-        d.site_set AS absorbed_site_set
-    FROM (SELECT * FROM exact_groups WHERE type_norm IS NULL OR status_norm IS NULL) d
-    JOIN (SELECT * FROM exact_groups WHERE type_norm IS NOT NULL OR status_norm IS NOT NULL) w
-        ON  d.person_id = w.person_id
-        AND d.condition_start_date = w.condition_start_date
-        AND d.condition_concept_id = w.condition_concept_id
-    --every field that is known in d must match w...
-    WHERE (d.type_norm IS NULL OR d.type_norm = w.type_norm)
-      AND (d.status_norm IS NULL OR d.status_norm = w.status_norm)
-    --...and w must fill in at least one field that is unknown in d
-      AND (   (d.type_norm IS NULL AND w.type_norm IS NOT NULL)
-           OR (d.status_norm IS NULL AND w.status_norm IS NOT NULL))
+        group_id, type_norm, site_set,
+        MAX(CASE WHEN type_norm IS NOT NULL THEN 1 ELSE 0 END) OVER w AS has_real_value,
+        --collect_list skips NULLs, so this only gathers sites from the unknown-value group (at most one per partition)
+        flatten(collect_list(CASE WHEN type_norm IS NULL THEN site_set END) OVER w) AS unknown_value_sites
+    FROM exact_groups
+    WINDOW w AS (PARTITION BY
+                 person_id, condition_concept_id, condition_start_date, status_norm)
 ),
 
-absorbed_groups as (
-    SELECT DISTINCT absorbed_group_id FROM absorptions
-),
-
---sites each surviving group picks up from the groups it absorbs
---(a group absorbed by a group that is itself absorbed is also matched directly to the final survivor,
---so chains like 0/0 -> X/0 -> X/Y are credited correctly)
-absorbed_sites as (
-    SELECT surviving_group_id, flatten(collect_list(absorbed_site_set)) AS absorbed_site_set
-    FROM absorptions
-    GROUP BY surviving_group_id
-),
-
---keep only groups that were not absorbed, and combine their own sites with any absorbed sites
+--drop unknown-value groups that have a real-value counterpart, and credit their sites to the real-value groups
 --note that this includes rows that were not themselves duplicated--it's just that the patient appears in more than one site
 --those rows are identified by only having a single site in the "contributing_sites" column
 dedup_groups as (
     SELECT
-        g.group_id AS surviving_condition_occurrence_id,
+        group_id AS surviving_condition_occurrence_id,
         concat_ws(',', sort_array(array_distinct(
-            concat(g.site_set, coalesce(s.absorbed_site_set, CAST(array() AS ARRAY<STRING>)))
+            CASE WHEN type_norm IS NOT NULL THEN concat(site_set, unknown_value_sites) ELSE site_set END
         ))) AS contributing_sites
-    FROM exact_groups g
-    LEFT JOIN absorbed_groups x ON g.group_id = x.absorbed_group_id
-    LEFT JOIN absorbed_sites s ON g.group_id = s.surviving_group_id
-    WHERE x.absorbed_group_id IS NULL
+    FROM override_resolution
+    WHERE type_norm IS NOT NULL OR has_real_value = 0
 ),
 
 --grab the full surviving rows back from condition_occurrence
@@ -120,8 +98,8 @@ untouched_rows as (
 	SELECT
         c.*, CAST(c.data_partner_id AS STRING) AS contributing_sites
     FROM condition_occurrence c
-    LEFT JOIN pts_in_multiple_sites p ON c.person_id = p.person_id
-    WHERE p.person_id IS NULL
+    LEFT JOIN pts_in_multiple_sites pts ON c.person_id = pts.person_id
+    WHERE pts.person_id IS NULL
 )
 
 --union all rows back together, making the full condition_occurrence table

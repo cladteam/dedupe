@@ -1,7 +1,7 @@
 -- ============================================================
 -- Author         : Emily Pfaff
 -- Date Created   : 12/8/26
--- Last Modified  : 12/8/26
+-- Last Modified  : 12/11/26
 -- OMOP Version   : 5.3.1
 -- OMOP Table     : procedure_occurrence
 -- ============================================================
@@ -11,19 +11,25 @@
 --   - procedure_occurrence_id is unique across the whole table, not just within a site
 -- ============================================================
 -- Duplicate rules:
---   1. Rows are duplicates if they match on person_id, procedure_concept_id, procedure_date,
+--   1. Rows are exact duplicates if they match on person_id, procedure_concept_id, procedure_date,
 --      procedure_type_concept_id, modifier_concept_id, and quantity. NULLs match NULLs on every field.
---      For procedure_type_concept_id, modifier_concept_id, and quantity, 0 and NULL are treated as the same value.
---   2. procedure_datetime is ignored: the date alone is sufficient for procedures. This means the same procedure
---      done twice on one day, with the same type, modifier, and quantity, is collapsed into one row.
---   3. A row is also a duplicate (and is absorbed) if it matches another row on every field except
---      procedure_type_concept_id, and its type is unknown (0/NULL) while the other row's type is a real value.
---      The row with the real type survives, and the absorbed row's sites are added to its contributing_sites.
---      If there are several rows with different real types, the unknown-type row's sites are credited to all of them.
---      Modifier and quantity have no override: an unknown modifier or quantity does NOT merge with a real one.
+--      procedure_datetime is not matched: rows on the same procedure_date match whatever their times.
+--      procedure_concept_id must match exactly: rows at different levels of a concept hierarchy are never treated as
+--      duplicates.
+--      For procedure_type_concept_id and modifier_concept_id, 0 and NULL are treated as the same value.
+--      For quantity, only NULL means unknown: 0 is a real value.
+--   2. A row is also a duplicate (and is absorbed) if it differs from another row ONLY on procedure_type_concept_id
+--      and quantity, and every field where they differ is unknown in this row and a real value in the other row. The
+--      row with the real value(s) survives, and the absorbed row's sites are added to its contributing_sites. If an
+--      absorbed row could match more than one surviving row, its sites are credited to all of them. Chains resolve to
+--      the most complete row.
+--   3. Rows that each have a real value where the other is unknown (e.g. X/unknown vs unknown/Y) do not absorb each
+--      other and both survive.
+--      modifier_concept_id has no override: an unknown value does NOT merge with a real one; both rows survive.
 -- ============================================================
 --This may not be efficient to run as CTEs. If so, this can be broken up into multiple stages where each step
---produces an intermediate table to feed into the next step.
+--produces an intermediate table to feed into the next step. exact_groups is the natural table to materialize,
+--since the absorption self-join reads it twice.
 
 --AI Transparency Statement: These scripts were written with the assistance of Claude. Thorough, human-led unit tests
 --will be completed and documented before these scripts are used in a production capacity.
@@ -36,17 +42,17 @@ with pts_in_multiple_sites as (
 	HAVING count(distinct data_partner_id) >= 2
 ),
 
---grab all procedure rows for those patients only
---normalize type, modifier, and quantity so that 0 and NULL are both NULL
+--grab all procedure_occurrence rows for those patients only
+--normalize type and modifier so that 0 and NULL are both NULL
 all_procs as (
 	SELECT p.*,
 		NULLIF(p.procedure_type_concept_id, 0) AS type_norm,
 		NULLIF(p.modifier_concept_id, 0) AS modifier_norm,
-		NULLIF(p.quantity, 0) AS quantity_norm
-	FROM procedure_occurrence p JOIN pts_in_multiple_sites m ON p.person_id = m.person_id
+		p.quantity AS quantity_norm
+	FROM procedure_occurrence p JOIN pts_in_multiple_sites pts ON p.person_id = pts.person_id
 ),
 
---collapse exact duplicates (rules 1 and 2), keeping the set of contributing sites for each group
+--collapse exact duplicates (rule 1), keeping the set of contributing sites for each group
 --we arbitrarily select the min procedure_occurrence_id to represent each group
 exact_groups as (
     SELECT
@@ -54,34 +60,61 @@ exact_groups as (
         collect_set(CAST(data_partner_id AS STRING)) AS site_set,
         MIN(procedure_occurrence_id) AS group_id
     FROM all_procs
-    GROUP BY person_id, procedure_concept_id, procedure_date, type_norm, modifier_norm, quantity_norm
+    GROUP BY
+        person_id, procedure_concept_id, procedure_date, type_norm, modifier_norm, quantity_norm
 ),
 
---apply the type override (rule 3)
---because type is the only field that can be overridden, a window over every other match field is enough;
---no self-join is needed (same approach as the measurement script's unit override)
---windows treat NULL = NULL in the partition, so unknown modifier and quantity match each other correctly
-type_resolution as (
+--find groups that should be absorbed into another group (rule 2)
+--this is a self-join, but only within groups that agree on every match field that cannot be overridden,
+--so each block is tiny and this is nothing like a full cartesian product
+--nullable fields are joined with <=> so that NULL matches NULL
+--both sides are pre-filtered: only a group with at least one unknown field can be absorbed, and only a group
+--with at least one known field can absorb
+absorptions as (
     SELECT
-        group_id, type_norm, site_set,
-        MAX(CASE WHEN type_norm IS NOT NULL THEN 1 ELSE 0 END) OVER w AS has_real_type,
-        --collect_list skips NULLs, so this only gathers sites from the unknown-type group (at most one per partition)
-        flatten(collect_list(CASE WHEN type_norm IS NULL THEN site_set END) OVER w) AS unknown_type_sites
-    FROM exact_groups
-    WINDOW w AS (PARTITION BY person_id, procedure_concept_id, procedure_date, modifier_norm, quantity_norm)
+        d.group_id AS absorbed_group_id,
+        w.group_id AS surviving_group_id,
+        d.site_set AS absorbed_site_set
+    FROM (SELECT * FROM exact_groups WHERE type_norm IS NULL OR quantity_norm IS NULL) d
+    JOIN (SELECT * FROM exact_groups WHERE type_norm IS NOT NULL OR quantity_norm IS NOT NULL) w
+        ON  d.person_id = w.person_id
+        AND d.procedure_concept_id = w.procedure_concept_id
+        AND d.procedure_date = w.procedure_date
+        AND d.modifier_norm <=> w.modifier_norm
+    --every field that is known in d must match w...
+    WHERE (d.type_norm     IS NULL OR d.type_norm     = w.type_norm)
+      AND (d.quantity_norm IS NULL OR d.quantity_norm = w.quantity_norm)
+    --...and w must fill in at least one field that is unknown in d
+      AND (   (d.type_norm     IS NULL AND w.type_norm     IS NOT NULL)
+           OR (d.quantity_norm IS NULL AND w.quantity_norm IS NOT NULL))
 ),
 
---drop unknown-type groups that have a real-type counterpart, and credit their sites to the real-type groups
+absorbed_groups as (
+    SELECT DISTINCT absorbed_group_id FROM absorptions
+),
+
+--sites each surviving group picks up from the groups it absorbs
+--(a group absorbed by a group that is itself absorbed is also matched directly to the final survivor,
+--so chains are credited correctly)
+absorbed_sites as (
+    SELECT surviving_group_id, flatten(collect_list(absorbed_site_set)) AS absorbed_site_set
+    FROM absorptions
+    GROUP BY surviving_group_id
+),
+
+--keep only groups that were not absorbed, and combine their own sites with any absorbed sites
 --note that this includes rows that were not themselves duplicated--it's just that the patient appears in more than one site
 --those rows are identified by only having a single site in the "contributing_sites" column
 dedup_groups as (
     SELECT
-        group_id AS surviving_procedure_occurrence_id,
+        g.group_id AS surviving_procedure_occurrence_id,
         concat_ws(',', sort_array(array_distinct(
-            CASE WHEN type_norm IS NOT NULL THEN concat(site_set, unknown_type_sites) ELSE site_set END
+            concat(g.site_set, coalesce(s.absorbed_site_set, CAST(array() AS ARRAY<STRING>)))
         ))) AS contributing_sites
-    FROM type_resolution
-    WHERE type_norm IS NOT NULL OR has_real_type = 0
+    FROM exact_groups g
+    LEFT JOIN absorbed_groups x ON g.group_id = x.absorbed_group_id
+    LEFT JOIN absorbed_sites s ON g.group_id = s.surviving_group_id
+    WHERE x.absorbed_group_id IS NULL
 ),
 
 --grab the full surviving rows back from procedure_occurrence
@@ -96,8 +129,8 @@ untouched_rows as (
 	SELECT
         p.*, CAST(p.data_partner_id AS STRING) AS contributing_sites
     FROM procedure_occurrence p
-    LEFT JOIN pts_in_multiple_sites m ON p.person_id = m.person_id
-    WHERE m.person_id IS NULL
+    LEFT JOIN pts_in_multiple_sites pts ON p.person_id = pts.person_id
+    WHERE pts.person_id IS NULL
 )
 
 --union all rows back together, making the full procedure_occurrence table
